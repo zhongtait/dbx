@@ -1229,6 +1229,11 @@ mod tests {
     fn does_not_match_non_integer_primary_key() {
         assert!(parse_sqlite_autoincrement_pk_columns("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").is_empty());
         assert!(parse_sqlite_autoincrement_pk_columns("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)").is_empty());
+        assert!(parse_pk("CREATE TABLE t (id INTEGER(10) PRIMARY KEY)").is_empty());
+        assert!(parse_pk("CREATE TABLE t (id INTEGER (10), PRIMARY KEY (id))").is_empty());
+        assert!(parse_pk("CREATE TABLE t (id INTEGER UNSIGNED PRIMARY KEY)").is_empty());
+        assert!(parse_pk("CREATE TABLE t (id INTEGER PRIMARY KEY DESC)").is_empty());
+        assert_eq!(parse_pk("CREATE TABLE t (id INTEGER, PRIMARY KEY (id DESC))"), vec!["id"]);
     }
 
     #[test]
@@ -1293,6 +1298,61 @@ mod tests {
         assert_eq!(id.extra.as_deref(), Some("autoincrement"));
         let name = cols.iter().find(|c| c.name == "name").expect("name col");
         assert!(name.extra.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_columns_tracks_generated_columns_and_exact_integer_primary_keys() {
+        let pool = connect_path(":memory:").await.unwrap();
+        execute_query(
+            &pool,
+            "CREATE TABLE t (id INTEGER(10) PRIMARY KEY, name TEXT, \
+             folded TEXT AS (lower(name)), size INTEGER GENERATED ALWAYS AS (length(name)) STORED)",
+        )
+        .await
+        .unwrap();
+        let columns = get_columns(&pool, "main", "t").await.unwrap();
+        assert_eq!(columns.iter().map(|col| col.name.as_str()).collect::<Vec<_>>(), ["id", "name", "folded", "size"]);
+        assert!(columns[0].is_primary_key);
+        assert!(columns[0].extra.is_none());
+        assert!(columns[1].extra.is_none());
+        assert_eq!(columns[2].extra.as_deref(), Some("generated always as virtual"));
+        assert_eq!(columns[3].extra.as_deref(), Some("generated always as stored"));
+    }
+
+    #[tokio::test]
+    async fn list_indexes_preserves_expression_key_positions() {
+        let pool = connect_path(":memory:").await.unwrap();
+        execute_query(&pool, "CREATE TABLE users (tenant INTEGER, email TEXT, region TEXT UNIQUE)").await.unwrap();
+        execute_query(&pool, "CREATE UNIQUE INDEX by_mail ON users (lower(email))").await.unwrap();
+        execute_query(
+            &pool,
+            r#"CREATE UNIQUE INDEX "user's key" ON users (tenant, lower(TRIM("email", ',')) DESC, region)"#,
+        )
+        .await
+        .unwrap();
+
+        let indexes = list_indexes(&pool, "main", "users").await.unwrap();
+        let mail = indexes.iter().find(|index| index.name == "by_mail").unwrap();
+        assert!(mail.is_unique);
+        assert_eq!(mail.columns, ["lower(email)"]);
+        assert_eq!(mail.key_is_expression, [true]);
+        let compound = indexes.iter().find(|index| index.name == "user's key").unwrap();
+        assert_eq!(compound.columns, ["tenant", r#"lower(TRIM("email", ','))"#, "region"]);
+        assert_eq!(compound.key_is_expression, [false, true, false]);
+        let simple = indexes.iter().find(|index| index.name.starts_with("sqlite_autoindex_")).unwrap();
+        assert_eq!(simple.columns, ["region"]);
+        assert_eq!(simple.key_is_expression, [false]);
+    }
+
+    #[test]
+    fn sqlite_index_never_exposes_a_partial_unique_key() {
+        for sql in [None, Some("invalid"), Some("CREATE INDEX idx ON users (tenant)")] {
+            let keys = vec![Some("tenant".into()), None];
+            let index = sqlite_index_info("idx".into(), true, "c", keys, sql);
+            assert_eq!(index.name, "idx");
+            assert!(index.columns.is_empty());
+            assert!(index.key_is_expression.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1617,38 +1677,71 @@ pub async fn list_tables(pool: &SqliteHandle, schema: &str) -> Result<Vec<TableI
     .map_err(|e| e.to_string())?
 }
 
+fn sqlite_column_info(
+    name: String,
+    data_type: String,
+    is_nullable: bool,
+    column_default: Option<String>,
+    is_primary_key: bool,
+    hidden: i32,
+    autoincrement_columns: &HashSet<String>,
+) -> Option<ColumnInfo> {
+    // table_xinfo also exposes virtual-table implementation columns (hidden = 1).
+    let extra = match hidden {
+        1 => return None,
+        2 => Some("generated always as virtual".to_string()),
+        3 => Some("generated always as stored".to_string()),
+        _ if is_primary_key && autoincrement_columns.contains(&name.to_ascii_lowercase()) => {
+            Some("autoincrement".to_string())
+        }
+        _ => None,
+    };
+    Some(ColumnInfo {
+        name,
+        data_type,
+        is_nullable,
+        column_default,
+        is_primary_key,
+        extra,
+        metadata_capabilities: Some(ColumnMetadataCapabilities::default_only()),
+        ..Default::default()
+    })
+}
+
 pub async fn get_columns(pool: &SqliteHandle, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, String> {
     if pool.is_remote() {
         let schema = remote_schema_name(schema);
-        let sql = format!("PRAGMA {}.table_info({})", sqlite_quote_ident(&schema), sqlite_quote_string(table));
-        return Ok(query_remote_rows(pool, &sql)
-            .await?
+        let create_sql_query = format!(
+            "SELECT sql FROM {}.sqlite_master WHERE type = 'table' AND name = {}",
+            sqlite_quote_ident(&schema),
+            sqlite_quote_string(table),
+        );
+        let autoincrement_columns = query_remote_rows(pool, &create_sql_query)
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|row| parse_sqlite_autoincrement_pk_columns(&json_cell_text(&row, 0)))
+            .unwrap_or_default();
+        let pragma =
+            |name: &str| format!("PRAGMA {}.{name}({})", sqlite_quote_ident(&schema), sqlite_quote_string(table));
+        let rows = match query_remote_rows(pool, &pragma("table_xinfo")).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            // SQLite versions before 3.26 silently ignore unknown pragmas.
+            _ => query_remote_rows(pool, &pragma("table_info")).await?,
+        };
+        return Ok(rows
             .into_iter()
-            .map(|row| {
-                let name = json_cell_text(&row, 1);
-                let is_pk = json_cell_i32(&row, 5) > 0;
-                ColumnInfo {
-                    name,
-                    data_type: json_cell_text(&row, 2),
-                    is_nullable: json_cell_i32(&row, 3) == 0,
-                    column_default: {
-                        let value = json_cell_text(&row, 4);
-                        if value.is_empty() {
-                            None
-                        } else {
-                            Some(value)
-                        }
-                    },
-                    is_primary_key: is_pk,
-                    extra: None,
-                    comment: None,
-                    numeric_precision: None,
-                    numeric_scale: None,
-                    character_maximum_length: None,
-                    enum_values: None,
-                    metadata_capabilities: Some(ColumnMetadataCapabilities::default_only()),
-                    ..Default::default()
-                }
+            .filter_map(|row| {
+                let default = json_cell_text(&row, 4);
+                sqlite_column_info(
+                    json_cell_text(&row, 1),
+                    json_cell_text(&row, 2),
+                    json_cell_i32(&row, 3) == 0,
+                    (!default.is_empty()).then_some(default),
+                    json_cell_i32(&row, 5) > 0,
+                    json_cell_i32(&row, 6),
+                    &autoincrement_columns,
+                )
             })
             .collect());
     }
@@ -1658,36 +1751,23 @@ pub async fn get_columns(pool: &SqliteHandle, schema: &str, table: &str) -> Resu
     tokio::task::spawn_blocking(move || {
         pool.with_connection(|conn| {
             let schema = sqlite_schema_name_for_connection(conn, &requested_schema)?;
-            let sql = format!("PRAGMA {}.table_info({})", sqlite_quote_ident(&schema), sqlite_quote_string(&table));
+            let sql = format!("PRAGMA {}.table_xinfo({})", sqlite_quote_ident(&schema), sqlite_quote_string(&table));
             let autoincrement_columns = sqlite_autoincrement_pk_columns(conn, &schema, &table).unwrap_or_default();
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| {
-                    let name: String = row.get("name")?;
-                    let is_pk = row.get::<_, i32>("pk")? > 0;
-                    let extra = if is_pk && autoincrement_columns.contains(&name.to_ascii_lowercase()) {
-                        Some("autoincrement".to_string())
-                    } else {
-                        None
-                    };
-                    Ok(ColumnInfo {
-                        name,
-                        data_type: row.get("type")?,
-                        is_nullable: row.get::<_, i32>("notnull")? == 0,
-                        column_default: row.get("dflt_value")?,
-                        is_primary_key: is_pk,
-                        extra,
-                        comment: None,
-                        numeric_precision: None,
-                        numeric_scale: None,
-                        character_maximum_length: None,
-                        enum_values: None,
-                        metadata_capabilities: Some(ColumnMetadataCapabilities::default_only()),
-                        ..Default::default()
-                    })
+                    Ok(sqlite_column_info(
+                        row.get("name")?,
+                        row.get("type")?,
+                        row.get::<_, i32>("notnull")? == 0,
+                        row.get("dflt_value")?,
+                        row.get::<_, i32>("pk")? > 0,
+                        row.get("hidden")?,
+                        &autoincrement_columns,
+                    ))
                 })
                 .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            rows.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
         })
     })
     .await
@@ -2012,8 +2092,8 @@ fn sqlite_autoincrement_pk_columns(conn: &Connection, schema: &str, table: &str)
 /// - The column's declared type, after case-insensitive normalization, is exactly
 ///   `INTEGER` (NOT `INT`, `BIGINT`, `SMALLINT`, etc.).
 /// - The column is the (only) primary key, declared either inline (`PRIMARY KEY`,
-///   optionally with `AUTOINCREMENT`) or via a single-column table-level
-///   `PRIMARY KEY (col)` constraint.
+///   except the historical inline `PRIMARY KEY DESC` case, optionally with
+///   `AUTOINCREMENT`) or via a single-column table-level `PRIMARY KEY (col)` constraint.
 ///
 /// On any parse failure (malformed SQL, unrecognized syntax) the function returns
 /// an empty set rather than panicking — callers fall back to the conservative
@@ -2066,7 +2146,7 @@ fn parse_sqlite_autoincrement_pk_columns(create_sql: &str) -> HashSet<String> {
         if column.has_inline_pk {
             inline_pk_count += 1;
             inline_pk_candidate = Some(column.name.clone());
-            if column.is_integer_type {
+            if column.is_integer_type && !column.inline_pk_desc {
                 found.insert(column.name.clone());
             }
         }
@@ -2297,6 +2377,7 @@ struct ColumnDefinition {
     name: String,
     is_integer_type: bool,
     has_inline_pk: bool,
+    inline_pk_desc: bool,
 }
 
 fn parse_column_definition(entry: &str) -> Option<ColumnDefinition> {
@@ -2315,51 +2396,34 @@ fn parse_column_definition(entry: &str) -> Option<ColumnDefinition> {
     }
     let name_lower = name_token.value.to_ascii_lowercase();
 
-    // Type token: optional, followed by optional parenthesized size.
-    let mut is_integer_type = false;
-    if let Some(first) = tokens.first() {
-        if first.kind == TokenKind::Identifier {
-            if first.value.eq_ignore_ascii_case("integer") {
-                is_integer_type = true;
-            }
-            // consume the type token; also consume size like "(10, 2)"
-            tokens.remove(0);
-            if let Some(t) = tokens.first() {
-                if t.value == "(" {
-                    // consume balanced parens
-                    let mut depth = 0_usize;
-                    while !tokens.is_empty() {
-                        let t = tokens.remove(0);
-                        if t.value == "(" {
-                            depth += 1;
-                        } else if t.value == ")" {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Only the exact declared type INTEGER aliases rowid. A size or another
+    // type word, e.g. INTEGER(10) or INTEGER UNSIGNED, changes that behavior.
+    let is_integer_type = tokens
+        .first()
+        .is_some_and(|token| token.kind == TokenKind::Identifier && token.value.eq_ignore_ascii_case("integer"))
+        && tokens.get(1).is_none_or(|token| token.kind == TokenKind::Keyword);
 
-    let has_inline_pk = tokens_contain_primary_key(&tokens);
+    let (has_inline_pk, inline_pk_desc) = inline_primary_key_flags(&tokens);
 
-    Some(ColumnDefinition { name: name_lower, is_integer_type, has_inline_pk })
+    Some(ColumnDefinition { name: name_lower, is_integer_type, has_inline_pk, inline_pk_desc })
 }
 
-fn tokens_contain_primary_key(tokens: &[Token]) -> bool {
-    for window in tokens.windows(2) {
-        if window[0].kind == TokenKind::Keyword
-            && window[0].value.eq_ignore_ascii_case("primary")
-            && window[1].kind == TokenKind::Keyword
-            && window[1].value.eq_ignore_ascii_case("key")
+fn inline_primary_key_flags(tokens: &[Token]) -> (bool, bool) {
+    let mut has_inline_pk = false;
+    let mut inline_pk_desc = false;
+    for index in 0..tokens.len().saturating_sub(1) {
+        if tokens[index].kind == TokenKind::Keyword
+            && tokens[index].value.eq_ignore_ascii_case("primary")
+            && tokens[index + 1].kind == TokenKind::Keyword
+            && tokens[index + 1].value.eq_ignore_ascii_case("key")
         {
-            return true;
+            has_inline_pk = true;
+            inline_pk_desc |= tokens
+                .get(index + 2)
+                .is_some_and(|token| token.kind == TokenKind::Keyword && token.value.eq_ignore_ascii_case("desc"));
         }
     }
-    false
+    (has_inline_pk, inline_pk_desc)
 }
 
 fn is_table_level_constraint(entry: &str) -> bool {
@@ -2551,6 +2615,63 @@ fn is_sql_keyword(value: &str) -> bool {
     )
 }
 
+fn sqlite_index_definition_sql(schema: &str, name: &str) -> String {
+    format!(
+        "SELECT sql FROM {}.sqlite_master WHERE type = 'index' AND name = {}",
+        sqlite_quote_ident(schema),
+        sqlite_quote_string(name),
+    )
+}
+
+fn sqlite_index_keys(keys: Vec<Option<String>>, create_sql: Option<&str>) -> Option<(Vec<String>, Vec<bool>)> {
+    // PRAGMA index_info returns a NULL name for each expression.
+    let key_is_expression: Vec<_> = keys.iter().map(Option::is_none).collect();
+    if !key_is_expression.contains(&true) {
+        return Some((keys.into_iter().flatten().collect(), key_is_expression));
+    }
+    let statements = Parser::parse_sql(&SQLiteDialect {}, create_sql?).ok()?;
+    let [Statement::CreateIndex(index)] = statements.as_slice() else { return None };
+    if index.columns.len() != keys.len() {
+        return None;
+    }
+    let columns = keys
+        .into_iter()
+        .zip(&index.columns)
+        .map(|(key, column)| key.unwrap_or_else(|| column.column.expr.to_string()))
+        .collect();
+    Some((columns, key_is_expression))
+}
+
+fn sqlite_index_info(
+    name: String,
+    is_unique: bool,
+    origin: &str,
+    keys: Vec<Option<String>>,
+    create_sql: Option<&str>,
+) -> IndexInfo {
+    // Keep the index visible if its DDL is unavailable or unsupported. Exposing
+    // only the named columns could imply a false single-column unique constraint.
+    let (columns, key_is_expression) = sqlite_index_keys(keys, create_sql).unwrap_or_default();
+    IndexInfo {
+        owner: None,
+        key_directions: Vec::new(),
+        visibility: None,
+        key_metadata_complete: false,
+        name,
+        columns,
+        is_unique,
+        is_primary: origin == "pk",
+        filter: None,
+        index_type: None,
+        included_columns: None,
+        comment: None,
+        key_is_expression,
+        column_opclasses: vec![],
+        key_options: Vec::new(),
+        constraint_backed: false,
+    }
+}
+
 pub async fn list_indexes(pool: &SqliteHandle, schema: &str, table: &str) -> Result<Vec<IndexInfo>, String> {
     if pool.is_remote() {
         let schema = remote_schema_name(schema);
@@ -2561,36 +2682,21 @@ pub async fn list_indexes(pool: &SqliteHandle, schema: &str, table: &str) -> Res
             let is_unique = json_cell_i32(&row, 2) != 0;
             let origin = json_cell_text(&row, 3);
             let info_sql = format!("PRAGMA {}.index_info({})", sqlite_quote_ident(&schema), sqlite_quote_string(&name));
-            let columns = query_remote_rows(pool, &info_sql)
+            let keys: Vec<_> = query_remote_rows(pool, &info_sql)
                 .await?
                 .into_iter()
-                .filter_map(|info| {
-                    let column = json_cell_text(&info, 2);
-                    if column.is_empty() {
-                        None
-                    } else {
-                        Some(column)
-                    }
-                })
+                .map(|info| info.get(2).and_then(|value| value.as_str()).map(str::to_owned))
                 .collect();
-            indexes.push(IndexInfo {
-                owner: None,
-                key_directions: Vec::new(),
-                visibility: None,
-                key_metadata_complete: false,
-                name,
-                columns,
-                is_unique,
-                is_primary: origin == "pk",
-                filter: None,
-                index_type: None,
-                included_columns: None,
-                comment: None,
-                key_is_expression: Vec::new(),
-                column_opclasses: vec![],
-                key_options: Vec::new(),
-                constraint_backed: false,
-            });
+            let create_sql = if keys.iter().any(Option::is_none) {
+                query_remote_rows(pool, &sqlite_index_definition_sql(&schema, &name))
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .map(|row| json_cell_text(&row, 0))
+            } else {
+                None
+            };
+            indexes.push(sqlite_index_info(name, is_unique, &origin, keys, create_sql.as_deref()));
         }
         return Ok(indexes);
     }
@@ -2624,33 +2730,17 @@ pub async fn list_indexes(pool: &SqliteHandle, schema: &str, table: &str) -> Res
                         sqlite_quote_string(&name)
                     ))
                     .map_err(|e| e.to_string())?;
-                let columns = col_stmt
+                let keys = col_stmt
                     .query_map([], |row| row.get::<_, Option<String>>("name"))
                     .map_err(|e| e.to_string())?
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-
-                indexes.push(IndexInfo {
-                    owner: None,
-                    key_directions: Vec::new(),
-                    visibility: None,
-                    key_metadata_complete: false,
-                    name,
-                    columns,
-                    is_unique,
-                    is_primary: origin == "pk",
-                    filter: None,
-                    index_type: None,
-                    included_columns: None,
-                    comment: None,
-                    key_is_expression: Vec::new(),
-                    column_opclasses: vec![],
-                    key_options: Vec::new(),
-                    constraint_backed: false,
-                });
+                    .map_err(|e| e.to_string())?;
+                let create_sql = if keys.iter().any(Option::is_none) {
+                    conn.query_row(&sqlite_index_definition_sql(&schema, &name), [], |row| row.get::<_, String>(0)).ok()
+                } else {
+                    None
+                };
+                indexes.push(sqlite_index_info(name, is_unique, &origin, keys, create_sql.as_deref()));
             }
             Ok(indexes)
         })

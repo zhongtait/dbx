@@ -1531,6 +1531,45 @@ fn allows_before_insert_trigger_populated_not_null(database_type: Option<Databas
     matches!(database_type, Some(DatabaseType::Mysql | DatabaseType::Firebird))
 }
 
+fn supports_default_only_insert(database_type: Option<DatabaseType>) -> bool {
+    matches!(
+        database_type,
+        Some(
+            DatabaseType::Mysql
+                | DatabaseType::Sqlite
+                | DatabaseType::Postgres
+                | DatabaseType::SqlServer
+                | DatabaseType::Firebird
+        )
+    )
+}
+
+fn validate_default_only_new_rows(options: &DataGridSaveStatementOptions) -> Option<String> {
+    if options.new_rows.is_empty()
+        || matches!(
+            options.database_type,
+            Some(DatabaseType::Hive | DatabaseType::Neo4j | DatabaseType::Tdengine | DatabaseType::Salesforce)
+        )
+        || uses_iotdb_table_model_save(options)
+        || supports_default_only_insert(options.database_type)
+    {
+        return None;
+    }
+
+    let columns = effective_columns(options);
+    let column_info = options.table_meta.columns.as_deref().unwrap_or(&[]);
+    let keep_unset_values = options.database_type == Some(DatabaseType::StarRocks);
+    if options
+        .new_rows
+        .iter()
+        .any(|row| grid_insert_pairs(options.database_type, &columns, row, column_info, keep_unset_values).is_empty())
+    {
+        Some("Cannot safely insert a row using only database defaults for this database type.".to_string())
+    } else {
+        None
+    }
+}
+
 fn validate_data_grid_save(options: &DataGridSaveStatementOptions) -> Option<String> {
     if let Some(error) = validate_oceanbase_blob_save(options) {
         return Some(error);
@@ -1570,55 +1609,66 @@ fn validate_data_grid_save(options: &DataGridSaveStatementOptions) -> Option<Str
     }
 
     let save_columns = effective_columns(options);
+    let column_info = options.table_meta.columns.as_deref().unwrap_or(&[]);
+    if let Some(error) = validate_default_only_new_rows(options) {
+        return Some(error);
+    }
     if let Some(error) = validate_generated_always_identity_insert_values(options, &save_columns) {
         return Some(error);
     }
-    let not_null_columns: Vec<String> = options
-        .table_meta
-        .columns
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter(|column| {
-            !column.is_nullable
-                && column.column_default.is_none()
-                && !is_auto_generated_column(column)
-                && !is_non_identity_generated_column(Some(column))
-                && !is_synthetic_row_id(options.database_type, Some(&column.name))
-        })
-        .map(|column| normalize_column_name(&column.name))
-        .collect();
     if let Some(error) = validate_clickhouse_mutable_updates(options) {
         return Some(error);
     }
 
-    if not_null_columns.is_empty() {
+    if column_info.is_empty() || (options.dirty_rows.is_empty() && options.new_rows.is_empty()) {
         return None;
     }
 
+    // Resolve each source column once before filtering. A generated `id` and a
+    // required quoted `ID` can coexist with different defaults and nullability.
+    let required_columns: Vec<_> = save_columns
+        .iter()
+        .map(|column| {
+            let name = column.as_deref()?;
+            let info = column_info_for(column_info, name)?;
+            (!info.is_nullable
+                && info.column_default.is_none()
+                && !is_auto_generated_column(info)
+                && !is_non_identity_generated_column(Some(info))
+                && !is_synthetic_row_id(options.database_type, Some(name))
+                && !is_neo4j_element_id(options.database_type, Some(name)))
+            .then_some((name, info))
+        })
+        .collect();
+
     for (_, changes) in &options.dirty_rows {
         for (column_index, value) in changes {
-            let source_column = save_columns.get(*column_index).and_then(|column| column.as_deref());
-            if is_null_write_to_not_null_column(options.database_type, &not_null_columns, source_column, value) {
-                return Some(null_write_error(source_column.unwrap_or_default()));
+            let Some(Some((name, _))) = required_columns.get(*column_index) else { continue };
+            if value.is_null() {
+                return Some(null_write_error(name));
             }
         }
     }
 
     // MySQL and Firebird BEFORE INSERT triggers can populate omitted NOT NULL columns. New-row NULL values are
     // omitted from the generated INSERT, so let MySQL or Firebird apply triggers or report missing required fields.
-    if !allows_before_insert_trigger_populated_not_null(options.database_type) {
-        for row in &options.new_rows {
-            for column_index in 0..options.columns.len() {
-                let source_column = save_columns.get(column_index).and_then(|column| column.as_deref());
-                if is_null_write_to_not_null_column(
-                    options.database_type,
-                    &not_null_columns,
-                    source_column,
-                    row.get(column_index).unwrap_or(&Value::Null),
-                ) {
-                    return Some(null_write_error(source_column.unwrap_or_default()));
-                }
+    if options.new_rows.is_empty() || allows_before_insert_trigger_populated_not_null(options.database_type) {
+        return None;
+    }
+    // SQL Server rowversion and computed columns are server-generated on INSERT.
+    let required_inserts: Vec<_> = required_columns
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, column)| {
+            let (name, info) = column?;
+            (!is_grid_insert_omitted_column(options.database_type, Some(info), Some(name), false))
+                .then_some((index, name))
+        })
+        .collect();
+    for row in &options.new_rows {
+        for &(index, name) in &required_inserts {
+            if row.get(index).is_none_or(Value::is_null) {
+                return Some(null_write_error(name));
             }
         }
     }
@@ -1952,6 +2002,27 @@ struct GuardedPredicate {
     requires_match: bool,
 }
 
+fn grid_insert_pairs<'a>(
+    database_type: Option<DatabaseType>,
+    columns: &'a [Option<String>],
+    row: &'a [Value],
+    column_info: &[DataGridColumnInfo],
+    keep_unset_values: bool,
+) -> Vec<(&'a str, &'a Value)> {
+    columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| Some((column.as_deref()?, row.get(index).unwrap_or(&Value::Null))))
+        .filter(|(column, value)| {
+            let info = column_info_for(column_info, column);
+            // Empty generated values must be omitted so the database supplies them.
+            (!info.is_some_and(is_auto_generated_column) || !grid_value_is_empty(value))
+                && !is_grid_insert_omitted_column(database_type, info, Some(column), false)
+                && (keep_unset_values || !value.is_null())
+        })
+        .collect()
+}
+
 /// Builds the statements the save executes, and alongside them the server-side
 /// guards for every keyless predicate those statements actually send. The guard
 /// is derived from the same `where_clause` value the UPDATE/DELETE carries, so
@@ -2125,31 +2196,12 @@ fn build_data_grid_save_statements(
             }
             continue;
         }
-        let insert_pairs: Vec<(&str, &Value)> = save_columns
-            .iter()
-            .enumerate()
-            .filter_map(|(index, column)| Some((column.as_deref()?, row.get(index).unwrap_or(&Value::Null))))
-            .filter(|(column, value)| {
-                let column_info = column_info_for(column_info, column);
-                // Empty generated values are omitted so the database can generate them. A non-empty
-                // GENERATED ALWAYS value is kept and gets OVERRIDING SYSTEM VALUE below.
-                !column_info.is_some_and(is_auto_generated_column) || !grid_value_is_empty(value)
-            })
-            .filter(|(column, _)| {
-                !is_grid_insert_omitted_column(
-                    options.database_type,
-                    column_info_for(column_info, column),
-                    Some(column),
-                    false,
-                )
-            })
-            .filter(|(_, value)| starrocks || !value.is_null())
-            .collect();
+        let insert_pairs = grid_insert_pairs(options.database_type, &save_columns, row, column_info, starrocks);
         if insert_pairs.is_empty() {
             if options.database_type == Some(DatabaseType::Mysql) {
                 statements
                     .push(data_grid_statement(options.database_type, format!("INSERT INTO {table} () VALUES ()")));
-            } else if options.database_type == Some(DatabaseType::Firebird) {
+            } else if supports_default_only_insert(options.database_type) {
                 statements
                     .push(data_grid_statement(options.database_type, format!("INSERT INTO {table} DEFAULT VALUES")));
             }
@@ -2292,13 +2344,19 @@ fn build_data_grid_rollback_statements(
         && find_column_index(options.database_type, &save_columns, DBX_ROWID_COLUMN).is_some();
 
     for row in &options.new_rows {
-        // Server-generated keys are unknown; never invent an undo predicate from
-        // the unset draft values. Reuse the existing key-based rollback guard.
+        // A DEFAULT VALUES insert has no client-known values to identify the
+        // inserted row. An all-NULL predicate could delete unrelated rows, so
+        // the whole save has no safe rollback when it includes one.
+        if grid_insert_pairs(options.database_type, &save_columns, row, column_info, false).is_empty() {
+            return Vec::new();
+        }
+        // SQLite allows multiple NULLs in a UNIQUE index. Clearing the unique
+        // value of a clone can make its draft indistinguishable from older rows.
         let where_clause = if matches!(
             options.database_type,
-            Some(DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Firebird)
+            Some(DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Firebird | DatabaseType::Sqlite)
         ) {
-            build_mysql_insert_rollback_where(options, &save_columns, row, column_info)
+            build_keyed_insert_rollback_where(options, &save_columns, row, column_info)
         } else {
             let where_clause = build_save_row_where(
                 options.database_type,
@@ -2680,7 +2738,7 @@ fn push_mysql_joined_batch_statement(
     statements.push(format!("{prefix}{body};"));
 }
 
-fn build_mysql_insert_rollback_where(
+fn build_keyed_insert_rollback_where(
     options: &DataGridSaveStatementOptions,
     columns: &[Option<String>],
     row: &[Value],
@@ -2694,10 +2752,13 @@ fn build_mysql_insert_rollback_where(
         let index = find_column_index(options.database_type, columns, primary_key)?;
         let value = row.get(index).unwrap_or(&Value::Null);
         let info = column_info_for(column_info, primary_key);
+        // SQLite stores an explicit INTEGER PRIMARY KEY verbatim, including 0.
+        // An empty generated key is omitted by grid_insert_pairs instead.
+        let explicit_sqlite_key = options.database_type == Some(DatabaseType::Sqlite) && !grid_value_is_empty(value);
         if value.is_null()
             || empty_string_saves_as_null(value, info)
-            || info.is_some_and(is_auto_generated_column)
-            || info.is_some_and(|column| is_non_identity_generated_column(Some(column)))
+            || (info.is_some_and(is_auto_generated_column) && !explicit_sqlite_key)
+            || is_non_identity_generated_column(info)
         {
             // Generated or trigger-populated keys are unknown until after INSERT.
             // Do not emit a rollback predicate that cannot match the inserted row.
@@ -4974,21 +5035,6 @@ pub fn is_non_identity_generated_column(column_info: Option<&DataGridColumnInfo>
     let extra = column_info.and_then(|column| column.extra.as_deref()).unwrap_or("").to_ascii_lowercase();
     (extra.contains("generated always as") || extra.contains("virtual generated") || extra.contains("stored generated"))
         && !extra.contains("identity")
-}
-
-fn is_null_write_to_not_null_column(
-    database_type: Option<DatabaseType>,
-    not_null_columns: &[String],
-    column: Option<&str>,
-    value: &Value,
-) -> bool {
-    let Some(column) = column else {
-        return false;
-    };
-    if is_synthetic_row_id(database_type, Some(column)) || is_neo4j_element_id(database_type, Some(column)) {
-        return false;
-    }
-    value.is_null() && not_null_columns.iter().any(|not_null| not_null == &normalize_column_name(column))
 }
 
 fn find_column_index(database_type: Option<DatabaseType>, columns: &[Option<String>], target: &str) -> Option<usize> {
@@ -14898,6 +14944,7 @@ mod tests {
 
         assert_eq!(result.validation_error, None);
         assert_eq!(result.statements, vec![r#"INSERT INTO "OnlineLogs" ("LogTime") VALUES ('2026-06-12T00:00:00Z');"#]);
+        assert!(result.rollback_statements.is_empty());
     }
 
     #[test]
@@ -14931,6 +14978,152 @@ mod tests {
             result.statements,
             vec![r#"INSERT INTO "OnlineLogs" ("OnlineLogId", "LogTime") VALUES (42, '2026-06-12T00:00:00Z');"#]
         );
+        assert_eq!(result.rollback_statements, vec![r#"DELETE FROM "OnlineLogs" WHERE "OnlineLogId" = 42;"#]);
+    }
+
+    fn default_only_clone_options(database_type: DatabaseType, extra: &str) -> DataGridSaveStatementOptions {
+        serde_json::from_value(json!({
+            "databaseType": database_type,
+            "tableMeta": {
+                "tableName": "users", "primaryKeys": ["id"],
+                "columns": [
+                    { "name": "id", "data_type": "integer", "is_primary_key": true, "extra": extra },
+                    { "name": "code", "data_type": "text", "is_nullable": true }
+                ]
+            },
+            "columns": ["id", "code"],
+            "rows": [[1, "one"]],
+            "newRows": [[null, null]]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_data_grid_save_inserts_default_only_clones() {
+        for (database_type, extra, expected) in [
+            (DatabaseType::Sqlite, "autoincrement", r#"INSERT INTO "users" DEFAULT VALUES;"#),
+            (DatabaseType::Postgres, "serial", r#"INSERT INTO "users" DEFAULT VALUES;"#),
+            (DatabaseType::SqlServer, "identity(1,1)", "INSERT INTO [users] DEFAULT VALUES;"),
+        ] {
+            let mut options = default_only_clone_options(database_type, extra);
+            // A blank generated key is omitted just like a NULL generated key.
+            options.new_rows.push(vec![json!(""), Value::Null]);
+            let prepared = prepare_data_grid_save(options);
+            assert_eq!(prepared.validation_error, None, "{database_type:?}");
+            assert_eq!(prepared.statements, vec![expected, expected], "{database_type:?}");
+            assert!(prepared.rollback_statements.is_empty(), "{database_type:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_data_grid_save_does_not_offer_partial_rollback_for_default_only_clone() {
+        let mut options = default_only_clone_options(DatabaseType::Sqlite, "autoincrement");
+        options.dirty_rows = vec![(0, vec![(1, json!("changed"))])];
+        let prepared = prepare_data_grid_save(options);
+        assert_eq!(prepared.validation_error, None);
+        assert_eq!(
+            prepared.statements,
+            vec![r#"UPDATE "users" SET "code" = 'changed' WHERE "id" = 1;"#, r#"INSERT INTO "users" DEFAULT VALUES;"#,]
+        );
+        assert!(prepared.rollback_statements.is_empty());
+    }
+
+    #[test]
+    fn prepare_data_grid_save_does_not_invent_default_only_keyless_clone_rollback() {
+        let options = serde_json::from_value(json!({
+            "databaseType": "sqlite",
+            "tableMeta": {
+                "tableName": "codes",
+                "columns": [{ "name": "code", "data_type": "text", "is_nullable": true }]
+            },
+            "columns": ["code"],
+            "rows": [[null], ["one"]],
+            "newRows": [[null]]
+        }))
+        .unwrap();
+        let prepared = prepare_data_grid_save(options);
+        assert_eq!(prepared.validation_error, None);
+        assert_eq!(prepared.statements, vec![r#"INSERT INTO "codes" DEFAULT VALUES;"#]);
+        // DELETE WHERE code IS NULL would also delete the pre-existing NULL row.
+        assert!(prepared.rollback_statements.is_empty());
+    }
+
+    #[test]
+    fn prepare_data_grid_save_omits_ambiguous_sqlite_clone_rollback() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE labels(email TEXT UNIQUE, name TEXT);
+                 INSERT INTO labels VALUES ('a', 'Ada'), (NULL, 'Ada');",
+            )
+            .unwrap();
+        let options = serde_json::from_value(json!({
+            "databaseType": "sqlite",
+            "tableMeta": {
+                "tableName": "labels",
+                "columns": [
+                    { "name": "email", "data_type": "text", "is_nullable": true },
+                    { "name": "name", "data_type": "text", "is_nullable": true }
+                ]
+            },
+            "columns": ["email", "name"],
+            // Only the source row was loaded. An older row off the page matches the clone.
+            "rows": [["a", "Ada"]],
+            "newRows": [[null, "Ada"]]
+        }))
+        .unwrap();
+        let prepared = prepare_data_grid_save(options);
+        assert_eq!(prepared.validation_error, None);
+        assert_eq!(connection.execute(&prepared.statements[0], []).unwrap(), 1);
+        let matches: i64 = connection
+            .query_row("SELECT count(*) FROM labels WHERE email IS NULL AND name = 'Ada'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(matches, 2);
+        assert!(prepared.rollback_statements.is_empty());
+    }
+
+    #[test]
+    fn prepare_data_grid_save_requires_every_sqlite_key_part_for_rollback() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE labels(tenant INTEGER, code TEXT, name TEXT DEFAULT 'Ada',
+                     display TEXT AS (upper(name)), PRIMARY KEY(tenant, code));
+                 INSERT INTO labels(tenant, code) VALUES (1, 'a'), (2, 'b');",
+            )
+            .unwrap();
+        let mut options: DataGridSaveStatementOptions = serde_json::from_value(json!({
+            "databaseType": "sqlite",
+            "tableMeta": {
+                "tableName": "labels", "primaryKeys": ["tenant", "code"],
+                "columns": [
+                    { "name": "tenant", "data_type": "integer" },
+                    { "name": "code", "data_type": "text", "is_nullable": true },
+                    { "name": "name", "data_type": "text", "column_default": "'Ada'" },
+                    { "name": "display", "data_type": "text", "extra": "virtual generated" }
+                ]
+            },
+            "columns": ["alias", "tenant", "name", "display"],
+            "sourceColumns": ["code", "tenant", "name", "display"],
+            "newRows": [["b", 1, null, null]]
+        }))
+        .unwrap();
+        let prepared = prepare_data_grid_save(options.clone());
+        assert_eq!(prepared.validation_error, None);
+        assert_eq!(connection.execute(&prepared.statements[0], []).unwrap(), 1);
+        assert_eq!(connection.execute(&prepared.rollback_statements[0], []).unwrap(), 1);
+
+        options.new_rows.push(vec![Value::Null, json!(2), Value::Null, Value::Null]);
+        let mixed = prepare_data_grid_save(options.clone());
+        assert_eq!(mixed.validation_error, None);
+        assert_eq!(mixed.statements.len(), 2);
+        assert!(mixed.rollback_statements.is_empty());
+
+        options.new_rows.truncate(1);
+        options.source_columns.as_mut().unwrap()[0] = None;
+        let incomplete = prepare_data_grid_save(options);
+        assert_eq!(incomplete.validation_error, None);
+        assert!(incomplete.rollback_statements.is_empty());
     }
 
     #[test]
@@ -14961,6 +15154,94 @@ mod tests {
 
         assert_eq!(result.validation_error, None);
         assert_eq!(result.statements, vec!["INSERT INTO `app`.`users` (`name`) VALUES ('Ada');"]);
+    }
+
+    #[test]
+    fn prepare_data_grid_save_omits_null_sqlserver_generated_columns() {
+        for rowversion_type in ["timestamp", "rowversion"] {
+            let mut options = DataGridSaveStatementOptions {
+                database_type: Some(DatabaseType::SqlServer),
+                identifier_quote: None,
+                server_version: None,
+                table_meta: DataGridTableMeta {
+                    catalog: None,
+                    database: None,
+                    schema: Some("dbo".to_string()),
+                    table_name: "items".to_string(),
+                    primary_keys: vec!["id".to_string()],
+                    columns: Some(vec![
+                        pk_column("id", "int", false, Some("identity(1,1)")),
+                        column("name", "nvarchar(50)", false, None),
+                        column("rv", rowversion_type, false, None),
+                        column("total", "int", false, Some("computed")),
+                    ]),
+                },
+                columns: vec!["id".to_string(), "name".to_string(), "rv".to_string(), "total".to_string()],
+                source_columns: None,
+                rows: vec![vec![json!(1), json!("Ada"), json!("0x0000000000000001"), json!(42)]],
+                dirty_rows: vec![],
+                deleted_rows: vec![],
+                new_rows: vec![vec![Value::Null, json!("Ada"), Value::Null, Value::Null]],
+                include_database_name: false,
+            };
+
+            let result = prepare_data_grid_save(options.clone());
+            assert_eq!(result.validation_error, None);
+            assert_eq!(result.statements, vec!["INSERT INTO [dbo].[items] ([name]) VALUES (N'Ada');"]);
+
+            // Ordinary NOT NULL fields must still be validated for both INSERT and UPDATE.
+            options.new_rows[0][1] = Value::Null;
+            assert_eq!(prepare_data_grid_save(options.clone()).validation_error, Some(null_write_error("name")));
+            options.new_rows.clear();
+            options.dirty_rows = vec![(0, vec![(1, Value::Null)])];
+            assert_eq!(prepare_data_grid_save(options).validation_error, Some(null_write_error("name")));
+        }
+    }
+
+    #[test]
+    fn prepare_data_grid_save_checks_case_distinct_postgres_source_columns() {
+        let mut options: DataGridSaveStatementOptions = serde_json::from_value(json!({
+            "databaseType": "postgres",
+            "tableMeta": {
+                "schema": "public", "tableName": "users", "primaryKeys": ["id"],
+                "columns": [
+                    { "name": "ID", "data_type": "text", "is_nullable": false },
+                    { "name": "id", "data_type": "integer", "extra": "identity", "is_primary_key": true }
+                ]
+            },
+            "columns": ["key", "label"],
+            "sourceColumns": ["id", "ID"],
+            "rows": [[1, "Ada"]],
+            "newRows": [[null, "Ada"]]
+        }))
+        .unwrap();
+        let result = prepare_data_grid_save(options.clone());
+        assert_eq!(result.validation_error, None);
+        assert_eq!(result.statements, vec![r#"INSERT INTO "public"."users" ("ID") VALUES ('Ada');"#]);
+
+        options.new_rows[0][1] = Value::Null;
+        assert_eq!(prepare_data_grid_save(options.clone()).validation_error, Some(null_write_error("ID")));
+        options.new_rows.clear();
+        options.dirty_rows = vec![(0, vec![(1, Value::Null)])];
+        assert_eq!(prepare_data_grid_save(options).validation_error, Some(null_write_error("ID")));
+    }
+
+    #[test]
+    fn prepare_data_grid_save_still_validates_postgres_timestamp_nulls() {
+        let options = serde_json::from_value(json!({
+            "databaseType": "postgres",
+            "tableMeta": {
+                "schema": "public", "tableName": "events", "primaryKeys": ["id"],
+                "columns": [
+                    { "name": "id", "data_type": "integer", "extra": "identity" },
+                    { "name": "created_at", "data_type": "timestamp", "is_nullable": false }
+                ]
+            },
+            "columns": ["id", "created_at"],
+            "newRows": [[null, null]]
+        }))
+        .unwrap();
+        assert_eq!(prepare_data_grid_save(options).validation_error, Some(null_write_error("created_at")));
     }
 
     #[test]

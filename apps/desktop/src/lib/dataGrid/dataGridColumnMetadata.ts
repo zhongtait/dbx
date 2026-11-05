@@ -9,12 +9,15 @@ export function resolveDataGridColumnNullability(context: "results" | "table-dat
 
 export function resolveDataGridColumnsByResultIndex(options: { resultColumns: readonly string[]; sourceColumns?: readonly (string | undefined)[]; tableColumns: readonly ColumnInfo[] }): Array<ColumnInfo | undefined> {
   const columnsByName = new Map<string, ColumnInfo>();
+  const columnsByLowercaseName = new Map<string, ColumnInfo | undefined>();
   for (const column of options.tableColumns) {
+    columnsByName.set(column.name, column);
     const key = column.name.toLowerCase();
-    if (!columnsByName.has(key)) columnsByName.set(key, column);
+    // Only fall back to a case-insensitive match when it identifies one column.
+    columnsByLowercaseName.set(key, columnsByLowercaseName.has(key) ? undefined : column);
   }
   return options.resultColumns.map((resultColumn, index) => {
     const columnName = options.sourceColumns ? options.sourceColumns[index] : resultColumn;
-    return columnName ? columnsByName.get(columnName.toLowerCase()) : undefined;
+    return columnName ? (columnsByName.get(columnName) ?? columnsByLowercaseName.get(columnName.toLowerCase())) : undefined;
   });
 }
