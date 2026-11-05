@@ -325,7 +325,7 @@ test("row data helper reuses unchanged rows and clones dirty rows only", () => {
   assert.deepEqual(row, ["AFW", 1995, 35271.907090628745]);
 });
 
-test("cloning a row copies non-generated primary key values without executing save", async () => {
+test("cloning a row clears all primary key values without executing save", async () => {
   setActivePinia(createPinia());
   installBrowserTestGlobals();
 
@@ -398,9 +398,9 @@ test("cloning a row copies non-generated primary key values without executing sa
   await nextTick();
 
   assert.equal(saveCalls, 0);
-  assert.deepEqual(editor.newRows.value, [["AFW", 1995, 35271.907090628745]]);
+  assert.deepEqual(editor.newRows.value, [[null, null, 35271.907090628745]]);
   assert.equal(editor.transactionActive.value, true);
-  assert.deepEqual(editor.editingCell.value, { rowId: -1, col: 0 });
+  assert.equal(editor.editingCell.value, null);
 
   await editor.saveChanges();
 
@@ -408,7 +408,7 @@ test("cloning a row copies non-generated primary key values without executing sa
   assert.deepEqual(editor.newRows.value, []);
 });
 
-test("cloning a row preserves its source and edited columns for custom saves", async () => {
+test("cloning a row tracks cleared keys and edits for custom saves", async () => {
   setActivePinia(createPinia());
   installBrowserTestGlobals();
 
@@ -422,10 +422,10 @@ test("cloning a row preserves its source and edited columns for custom saves", a
 
   editor.cloneRow(0);
   assert.equal(editor.newRowMeta.value[0]?.sourceIndex, 0);
-  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, undefined);
+  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, [0]);
 
   editor.applyCellValue(-1, 1, "Grace");
-  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, [1]);
+  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, [0, 1]);
 
   await editor.saveChanges();
   assert.deepEqual(savedMeta, [
@@ -433,7 +433,7 @@ test("cloning a row preserves its source and edited columns for custom saves", a
       token: 1,
       placement: { anchorId: 0, position: "below" },
       sourceIndex: 0,
-      editedColumns: [1],
+      editedColumns: [0, 1],
     },
   ]);
 });
@@ -446,8 +446,8 @@ test("cloning an edited source row marks its pending changes as explicit", () =>
   editor.applyCellValue(0, 1, "Lin");
   editor.cloneRow(0);
 
-  assert.deepEqual(editor.newRows.value, [[1, "Lin"]]);
-  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, [1]);
+  assert.deepEqual(editor.newRows.value, [[null, "Lin"]]);
+  assert.deepEqual(editor.newRowMeta.value[0]?.editedColumns, [0, 1]);
 });
 
 test("cloning a row clears auto-generated key columns", async () => {
